@@ -84,6 +84,10 @@ class TeacherPlanCatalogPanel extends StatefulWidget {
   final ValueChanged<TeacherTimetableCategory> onToggleCategory;
   final ValueChanged<TeacherTimetableTarget> onSelectTarget;
   final bool Function(TeacherTimetableTarget target)? isTargetEnabled;
+  final ({String key, Future<bool> Function() check}) Function(
+    TeacherTimetableTarget target,
+  )?
+  offlineProbe;
   final ScrollController? scrollController;
 
   const TeacherPlanCatalogPanel({
@@ -97,6 +101,7 @@ class TeacherPlanCatalogPanel extends StatefulWidget {
     required this.onToggleCategory,
     required this.onSelectTarget,
     this.isTargetEnabled,
+    this.offlineProbe,
     this.scrollController,
   });
 
@@ -108,11 +113,27 @@ class TeacherPlanCatalogPanel extends StatefulWidget {
 class _TeacherPlanCatalogPanelState extends State<TeacherPlanCatalogPanel> {
   final TextEditingController _searchController = TextEditingController();
   String _query = '';
+  String? _offlineRequestKey;
+  Future<bool>? _offlineAvailability;
 
   @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  TeacherTimetableTarget? _buildDirectTeacherTarget(String trimmedQuery) {
+    if (!widget.overview.canViewOtherTeachers) return null;
+    if (!isValidCustomTeacherCode(trimmedQuery)) return null;
+    final lower = trimmedQuery.toLowerCase();
+    final ownIdLower = widget.ownTeacherId?.trim().toLowerCase();
+    if (ownIdLower != null && ownIdLower.isNotEmpty && ownIdLower == lower) {
+      return null;
+    }
+    for (final ref in widget.overview.teachers) {
+      if (ref.id.trim().toLowerCase() == lower) return null;
+    }
+    return buildCustomTeacherTarget(trimmedQuery, widget.overview);
   }
 
   List<_CatalogSection> _buildSections(AppLocalizations l10n) {
@@ -308,6 +329,17 @@ class _TeacherPlanCatalogPanelState extends State<TeacherPlanCatalogPanel> {
                 ) ??
                 false));
 
+    final directTeacherTarget = isSearching
+        ? _buildDirectTeacherTarget(trimmedQuery)
+        : null;
+    final probe = directTeacherTarget == null
+        ? null
+        : widget.offlineProbe?.call(directTeacherTarget);
+    if (probe?.key != _offlineRequestKey) {
+      _offlineRequestKey = probe?.key;
+      _offlineAvailability = probe == null ? null : probe.check();
+    }
+
     final showQuickStrip =
         !isSearching && (own != null || widget.recentTargets.isNotEmpty);
 
@@ -339,7 +371,8 @@ class _TeacherPlanCatalogPanelState extends State<TeacherPlanCatalogPanel> {
         ),
         const Divider(height: 1),
         Expanded(
-          child: sections.isEmpty && !ownMatchesQuery
+          child:
+              sections.isEmpty && !ownMatchesQuery && directTeacherTarget == null
               ? Center(
                   child: Padding(
                     padding: const EdgeInsets.all(16),
@@ -381,10 +414,90 @@ class _TeacherPlanCatalogPanelState extends State<TeacherPlanCatalogPanel> {
                         onSelectTarget: widget.onSelectTarget,
                         isTargetEnabled: widget.isTargetEnabled,
                       ),
+                    if (directTeacherTarget != null)
+                      Padding(
+                        padding: EdgeInsets.only(
+                          top: sections.isEmpty && !ownMatchesQuery ? 4 : 8,
+                        ),
+                        child: FutureBuilder<bool>(
+                          key: ValueKey(_offlineRequestKey),
+                          future: _offlineAvailability,
+                          builder: (context, snapshot) =>
+                              _DirectTeacherLookupTile(
+                                code: directTeacherTarget.id,
+                                selected:
+                                    widget.activeTarget == directTeacherTarget,
+                                enabled: probe == null
+                                    ? _isEnabled(directTeacherTarget)
+                                    : snapshot.data == true,
+                                onTap: () =>
+                                    widget.onSelectTarget(directTeacherTarget),
+                              ),
+                        ),
+                      ),
                   ],
                 ),
         ),
       ],
+    );
+  }
+}
+
+class _DirectTeacherLookupTile extends StatelessWidget {
+  final String code;
+  final bool selected;
+  final bool enabled;
+  final VoidCallback onTap;
+
+  const _DirectTeacherLookupTile({
+    required this.code,
+    required this.selected,
+    required this.enabled,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final cs = Theme.of(context).colorScheme;
+    final disabledFg = cs.onSurface.withValues(alpha: 0.38);
+    return Material(
+      color: selected
+          ? cs.secondaryContainer
+          : cs.surfaceContainerHighest.withValues(alpha: enabled ? 0.55 : 0.25),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: enabled ? onTap : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+          child: Row(
+            children: [
+              Icon(
+                Icons.person_search_outlined,
+                size: 18,
+                color: !enabled
+                    ? disabledFg
+                    : (selected ? cs.onSecondaryContainer : cs.primary),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  l10n.teacherTimetableOpenTeacherDirect(code),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: !enabled
+                        ? disabledFg
+                        : (selected ? cs.onSecondaryContainer : cs.onSurface),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -807,6 +920,7 @@ class TeacherEntryInspectorPanel extends StatelessWidget {
   final TeacherTimetableOverview overview;
   final TeacherEntrySelection selection;
   final DateTime weekStart;
+  final String? selectedBadge;
   final ValueChanged<TeacherTimetableTarget> onOpenTarget;
   final ValueChanged<TeacherTimetableEntry> onSelectSibling;
   final bool Function(TeacherTimetableTarget target)? isTargetEnabled;
@@ -819,6 +933,7 @@ class TeacherEntryInspectorPanel extends StatelessWidget {
     required this.overview,
     required this.selection,
     required this.weekStart,
+    this.selectedBadge,
     required this.onOpenTarget,
     required this.onSelectSibling,
     this.isTargetEnabled,
@@ -867,21 +982,65 @@ class TeacherEntryInspectorPanel extends StatelessWidget {
         ? '$dayName · ${l10n.teacherTimetablePauseBefore(hourRow?.label ?? '${entry.hourIndex ?? ''}.')}'
         : _formatLessonTime(context, dayName, hourRow, entry, plan.timesHidden);
 
+    final List<TeacherDisplayEntry> dayDisplayEntries =
+        (selection.dayColumnIndex >= 0 &&
+            selection.dayColumnIndex < plan.days.length)
+        ? teacherDisplayEntriesForDay(
+            plan.days[selection.dayColumnIndex],
+            displayedDay: date,
+            planWeekBadge: plan.weekBadge,
+            selectedBadge: selectedBadge,
+          )
+        : const [];
+
+    TeacherTimetableEntry? pairedRegular = selection.pairedRegular;
+    final additionalChanges = <TeacherTimetableEntry>[
+      ...selection.additionalChanges,
+    ];
+    for (final display in dayDisplayEntries) {
+      if (display.entry.id == entry.id) {
+        pairedRegular ??= display.pairedRegular;
+        if (additionalChanges.isEmpty && display.additionalChanges.isNotEmpty) {
+          additionalChanges.addAll(display.additionalChanges);
+        }
+        break;
+      }
+      if (display.additionalChanges.any((c) => c.id == entry.id)) {
+        pairedRegular ??= display.pairedRegular;
+        if (!additionalChanges.any((c) => c.id == display.entry.id)) {
+          additionalChanges.add(display.entry);
+        }
+        for (final otherChange in display.additionalChanges) {
+          if (otherChange.id != entry.id &&
+              !additionalChanges.any((c) => c.id == otherChange.id)) {
+            additionalChanges.add(otherChange);
+          }
+        }
+        break;
+      }
+    }
+
     final metadata = resolveEntryMetadata(
       entry: entry,
+      pairedRegular: pairedRegular,
       plan: plan,
       overview: overview,
       openRoomPlanLabel: l10n.teacherTimetableOpenRoomPlan,
     );
 
     final siblings = <TeacherTimetableEntry>[];
-    if (selection.dayColumnIndex >= 0 &&
-        selection.dayColumnIndex < plan.days.length &&
-        !entry.isBreakSupervision) {
-      for (final other in plan.days[selection.dayColumnIndex]) {
-        if (other.id != entry.id &&
-            !other.isBreakSupervision &&
-            other.hourIndex == entry.hourIndex) {
+    final seenSiblingIds = <String>{entry.id};
+    if (!entry.isBreakSupervision) {
+      for (final extra in additionalChanges) {
+        if (seenSiblingIds.add(extra.id)) {
+          siblings.add(extra);
+        }
+      }
+      for (final display in dayDisplayEntries) {
+        final other = display.entry;
+        if (!other.isBreakSupervision &&
+            other.hourIndex == entry.hourIndex &&
+            seenSiblingIds.add(other.id)) {
           siblings.add(other);
         }
       }
@@ -917,6 +1076,11 @@ class TeacherEntryInspectorPanel extends StatelessWidget {
                       cell.title,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w700,
+                        decoration:
+                            entry.kind ==
+                                TeacherTimetableEntryKind.substitutionChanged
+                            ? TextDecoration.lineThrough
+                            : null,
                       ),
                     ),
                   ),
