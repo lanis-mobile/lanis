@@ -16,6 +16,8 @@ class _Session implements LanisSession {
   @override
   AccountType get accountTypeOrNull => type;
   @override
+  int get authGeneration => 0;
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
