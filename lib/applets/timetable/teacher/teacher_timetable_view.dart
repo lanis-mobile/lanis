@@ -83,7 +83,7 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
   final ValueNotifier<int> _freeRoomsNotifier = ValueNotifier<int>(0);
 
   // Offline availability state (tracks which catalog targets & versions are cached)
-  Set<String> _offlineCachedTargetKeys = const {};
+  Set<String> _offlineCachedRequestKeys = const {};
   Set<String> _offlineCachedVersionDates = const {};
   String? _offlineCatalogSignature;
   String? _offlineVersionsSignature;
@@ -128,6 +128,7 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
   ) {
     if (_recentTargetKeys.isEmpty) return const [];
     final byKey = <String, TeacherTimetableTarget>{};
+    final teachersByLowerId = <String, TeacherTimetableTarget>{};
     final ownIdLower = _ownTeacherId?.trim().toLowerCase();
     for (final list in [
       overview.teachers,
@@ -144,12 +145,41 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
         }
         final t = TeacherTimetableTarget(reference: ref);
         byKey[t.key] = t;
+        if (ref.category == TeacherTimetableCategory.teacher) {
+          teachersByLowerId[ref.id.trim().toLowerCase()] = t;
+        }
       }
     }
-    return [
-      for (final key in _recentTargetKeys)
-        if (byKey.containsKey(key)) byKey[key]!,
-    ];
+    final resolved = <TeacherTimetableTarget>[];
+    final seenKeys = <String>{};
+    for (final key in _recentTargetKeys) {
+      final catalogMatch = byKey[key];
+      if (catalogMatch != null) {
+        if (seenKeys.add(catalogMatch.key)) resolved.add(catalogMatch);
+        continue;
+      }
+      if (!overview.canViewOtherTeachers) continue;
+      const teacherPrefix = 'teacher:';
+      if (!key.startsWith(teacherPrefix)) continue;
+      final code = key.substring(teacherPrefix.length).trim();
+      if (!isValidCustomTeacherCode(code)) continue;
+      final lower = code.toLowerCase();
+      if (ownIdLower != null && ownIdLower.isNotEmpty && lower == ownIdLower) {
+        continue;
+      }
+      final caseInsensitiveCatalog = teachersByLowerId[lower];
+      if (caseInsensitiveCatalog != null) {
+        if (seenKeys.add(caseInsensitiveCatalog.key)) {
+          resolved.add(caseInsensitiveCatalog);
+        }
+        continue;
+      }
+      final custom = buildCustomTeacherTarget(code, overview);
+      if (seenKeys.add(custom.key)) {
+        resolved.add(custom);
+      }
+    }
+    return resolved;
   }
 
   void _toggleCatalogCategory(TeacherTimetableCategory category) {
@@ -185,7 +215,30 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
     if (target == _activeTarget && _planForTarget(target) != null) return true;
     final cacheKey = _planCacheKey(target, _selectedVersionDate);
     if (_loadedPlans.containsKey(cacheKey)) return true;
-    return _offlineCachedTargetKeys.contains(target.key);
+    final request = _offlinePlanRequest(target, _selectedVersionDate);
+    return _offlineCachedRequestKeys.contains(
+      request.keyFor(_accountId).identity,
+    );
+  }
+
+  CacheRequest<TeacherTimetablePlan> _offlinePlanRequest(
+    TeacherTimetableTarget target,
+    String? versionDate,
+  ) => TimetableTeacherParserCacheRequests.getTimetable(
+    _referenceForTarget(target, versionDate),
+  );
+
+  ({String key, Future<bool> Function() check}) _offlineProbeForTarget(
+    TeacherTimetableTarget target,
+  ) {
+    final accountId = _accountId;
+    final request = _offlinePlanRequest(target, _selectedVersionDate);
+    final cache = _cache;
+    return (
+      key: request.keyFor(accountId).identity,
+      check: () =>
+          cache.isCacheAvailableFor(accountId: accountId, request: request),
+    );
   }
 
   bool _isVersionAvailableOffline(TimetableVersion version) {
@@ -213,7 +266,7 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
     }
 
     final catalogSignature =
-        '${identityHashCode(overview)}|${ownTarget?.key}|'
+        '$_accountId|${identityHashCode(overview)}|${ownTarget?.key}|'
         '${_selectedVersionDate ?? ''}|${_defaultVersionDate ?? ''}';
     if (_offlineCatalogSignature != catalogSignature) {
       _offlineCatalogSignature = catalogSignature;
@@ -253,48 +306,27 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
   }) async {
     final rev = ++_offlineCatalogRevision;
     final versionDate = _selectedVersionDate;
-    final targets = <TeacherTimetableTarget>[
-      ?ownTarget,
-      for (final ref in overview.teachers)
-        TeacherTimetableTarget(reference: ref),
-      for (final ref in overview.classes)
-        TeacherTimetableTarget(reference: ref),
-      for (final ref in overview.rooms) TeacherTimetableTarget(reference: ref),
-      for (final ref in overview.breakSupervisions)
-        TeacherTimetableTarget(reference: ref),
-    ];
-
-    final cachedTargets = <String>{};
-    final requestToTargets =
-        <CacheRequest<TeacherTimetablePlan>, List<TeacherTimetableTarget>>{};
-    for (final target in targets) {
-      if (_loadedPlans.containsKey(_planCacheKey(target, versionDate))) {
-        cachedTargets.add(target.key);
-        continue;
-      }
-      final request = TimetableTeacherParserCacheRequests.getTimetable(
-        _referenceForTarget(target, versionDate),
+    final accountId = _accountId;
+    final requests = {
+      if (ownTarget != null) _offlinePlanRequest(ownTarget, versionDate),
+      for (final target in _resolveRecentTargets(overview))
+        _offlinePlanRequest(target, versionDate),
+      for (final target in _catalogTargets(overview))
+        _offlinePlanRequest(target, versionDate),
+    };
+    Set<CacheRequest<TeacherTimetablePlan>> available = const {};
+    try {
+      available = await _cache.availableRequestsFor(
+        accountId: accountId,
+        requests: requests,
       );
-      requestToTargets.putIfAbsent(request, () => []).add(target);
-    }
-
-    if (requestToTargets.isNotEmpty) {
-      try {
-        final available = await _cache.availableRequestsFor(
-          accountId: _accountId,
-          requests: requestToTargets.keys,
-        );
-        for (final req in available) {
-          for (final target in requestToTargets[req]!) {
-            cachedTargets.add(target.key);
-          }
-        }
-      } catch (_) {}
-    }
+    } catch (_) {}
 
     if (!mounted || rev != _offlineCatalogRevision) return;
     setState(() {
-      _offlineCachedTargetKeys = cachedTargets;
+      _offlineCachedRequestKeys = {
+        for (final request in available) request.keyFor(accountId).identity,
+      };
     });
   }
 
@@ -433,48 +465,63 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
     super.dispose();
   }
 
-  TeacherTimetableTarget? _buildOwnTarget(
+  TeacherTimetableTarget _buildOwnTarget(
     TeacherTimetableOverview overview,
     String ownLabel,
-  ) {
-    final url = overview.ownTimetableUrl;
-    if (url == null) return null;
-    return TeacherTimetableTarget(
-      isOwn: true,
-      displayLabel: ownLabel,
-      // Keep reference.label locale-independent so cached own plans stay
-      // reachable across app language changes.
-      reference: TeacherTimetableReference(
-        category: TeacherTimetableCategory.teacher,
-        id: '',
-        label: '',
-        url: url,
-      ),
-    );
+  ) => buildOwnTeacherTarget(overview, ownLabel);
+
+  Iterable<TeacherTimetableTarget> _catalogTargets(
+    TeacherTimetableOverview overview,
+  ) sync* {
+    for (final references in [
+      overview.teachers,
+      overview.classes,
+      overview.rooms,
+      overview.breakSupervisions,
+    ]) {
+      for (final reference in references) {
+        yield TeacherTimetableTarget(reference: reference);
+      }
+    }
   }
 
-  TeacherTimetableTarget? _defaultTargetFor(
+  Future<
+    ({TeacherTimetableTarget target, MaybeCacheResult<TeacherTimetablePlan> plan})?
+  > _firstCachedCatalogPlan(
     TeacherTimetableOverview overview,
-    String ownLabel,
-  ) {
-    final own = _buildOwnTarget(overview, ownLabel);
-    if (own != null) return own;
-    if (overview.teachers.isNotEmpty) {
-      return TeacherTimetableTarget(reference: overview.teachers.first);
-    }
-    if (overview.classes.isNotEmpty) {
-      return TeacherTimetableTarget(reference: overview.classes.first);
-    }
-    if (overview.rooms.isNotEmpty) {
-      return TeacherTimetableTarget(reference: overview.rooms.first);
-    }
-    if (overview.breakSupervisions.isNotEmpty) {
-      return TeacherTimetableTarget(
-        reference: overview.breakSupervisions.first,
+    String? versionDate,
+  ) async {
+    final accountId = _accountId;
+    final cache = _cache;
+    final candidates = {
+      for (final target in _catalogTargets(overview))
+        _offlinePlanRequest(target, versionDate): target,
+    };
+    try {
+      final available = await cache.availableRequestsFor(
+        accountId: accountId,
+        requests: candidates.keys,
       );
-    }
+      for (final entry in candidates.entries) {
+        if (!available.contains(entry.key)) continue;
+        try {
+          final plan = await cache.readCacheFor(
+            accountId: accountId,
+            request: entry.key,
+          );
+          return (target: entry.value, plan: plan);
+        } on CacheUnavailableException {
+          // Another cached catalog plan may still be usable.
+        }
+      }
+    } catch (_) {}
     return null;
   }
+
+  TeacherTimetableTarget _defaultTargetFor(
+    TeacherTimetableOverview overview,
+    String ownLabel,
+  ) => _buildOwnTarget(overview, ownLabel);
 
   void _ensureInitialTargetLoaded(
     TeacherTimetableOverview overview,
@@ -482,10 +529,14 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
   ) {
     if (_activeTarget != null) return;
     final initial = _defaultTargetFor(overview, ownLabel);
-    if (initial == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _activeTarget != null) return;
-      unawaited(_selectTarget(initial));
+      unawaited(
+        _selectTarget(
+          initial,
+          fallbackOverview: overview.ownTimetableUrl == null ? overview : null,
+        ),
+      );
     });
   }
 
@@ -548,6 +599,8 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
     bool preserveFreeRoomsPane = false,
     bool rollbackVersionOnFailure = false,
     String? previousVersionDate,
+    TeacherTimetableOverview? fallbackOverview,
+    MaybeCacheResult<TeacherTimetablePlan>? cachedPlan,
   }) async {
     final rev = ++_planRevision;
     final versionDate = _selectedVersionDate;
@@ -564,7 +617,9 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
         }
       }
       _activeTarget = target;
-      _recordRecentTarget(target);
+      if (alreadyLoaded != null) {
+        _recordRecentTarget(target);
+      }
       if (!target.isOwn) {
         _expandedCategories.add(target.category);
       }
@@ -587,7 +642,7 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
       return;
     }
 
-    if (alreadyLoaded == null && !forceRefresh) {
+    if (cachedPlan == null && alreadyLoaded == null && !forceRefresh) {
       final cached = await _tryReadCachedPlan(requestRef);
       if (mounted && rev == _planRevision && cached != null) {
         setState(() {
@@ -604,19 +659,19 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
           }
           _lastDisplayedPlan = cached.data;
           _lastLoadedVersionDate = versionDate;
-          if (target.isOwn && cached.data.targetId.isNotEmpty) {
-            _ownTeacherId = cached.data.targetId;
+          if (target.isOwn && isReliableTeacherCode(cached.data.targetId)) {
+            _ownTeacherId = cached.data.targetId.trim();
           }
+          _recordRecentTarget(target);
           _planLoading = false;
         });
       }
     }
 
     try {
-      final result = await _readPlan(
-        requestRef,
-        forceRefresh: forceRefresh,
-      );
+      final result =
+          cachedPlan ??
+          await _readPlan(requestRef, forceRefresh: forceRefresh);
       if (!mounted || rev != _planRevision) return;
       setState(() {
         _loadedPlans[cacheKey] = result.data;
@@ -632,9 +687,10 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
         }
         _lastDisplayedPlan = result.data;
         _lastLoadedVersionDate = versionDate;
-        if (target.isOwn && result.data.targetId.isNotEmpty) {
-          _ownTeacherId = result.data.targetId;
+        if (target.isOwn && isReliableTeacherCode(result.data.targetId)) {
+          _ownTeacherId = result.data.targetId.trim();
         }
+        _recordRecentTarget(target);
         _validateWeekSelectionFor(result.data);
         _planLoading = false;
         _planError = null;
@@ -642,6 +698,25 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
       });
     } catch (error, stack) {
       if (!mounted || rev != _planRevision) return;
+      if (fallbackOverview != null && !_loadedPlans.containsKey(cacheKey)) {
+        if (_isOfflineNow || CacheService.isTransportFailure(error)) {
+          final fallback = await _firstCachedCatalogPlan(
+            fallbackOverview,
+            versionDate,
+          );
+          if (!mounted || rev != _planRevision) return;
+          if (fallback != null) {
+            await _selectTarget(fallback.target, cachedPlan: fallback.plan);
+            return;
+          }
+        } else if (error is! CacheUnavailableException) {
+          final fallback = _catalogTargets(fallbackOverview).firstOrNull;
+          if (fallback != null) {
+            await _selectTarget(fallback);
+            return;
+          }
+        }
+      }
       setState(() {
         _planLoading = false;
         if (!_loadedPlans.containsKey(cacheKey)) {
@@ -664,7 +739,7 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
     TeacherTimetableOverview overview,
   ) {
     if (current.isOwn) {
-      return _buildOwnTarget(overview, current.label) ?? current;
+      return _buildOwnTarget(overview, current.label);
     }
     final list = switch (current.category) {
       TeacherTimetableCategory.teacher => overview.teachers,
@@ -675,6 +750,18 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
     for (final ref in list) {
       if (ref.id == current.id) {
         return TeacherTimetableTarget(reference: ref);
+      }
+    }
+    if (current.category == TeacherTimetableCategory.teacher) {
+      final lower = current.id.trim().toLowerCase();
+      for (final ref in overview.teachers) {
+        if (ref.id.trim().toLowerCase() == lower) {
+          return TeacherTimetableTarget(reference: ref);
+        }
+      }
+      if (overview.canViewOtherTeachers &&
+          isValidCustomTeacherCode(current.id)) {
+        return buildCustomTeacherTarget(current.id, overview);
       }
     }
     return current;
@@ -689,7 +776,7 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
       final target = freshOverview != null
           ? _rebindTargetFromOverview(active, freshOverview)
           : active;
-      final overviewDate = target.reference.url.queryParameters['date']?.trim();
+      final overviewDate = readTimetableDateParam(target.reference.url);
       if (overviewDate != null &&
           overviewDate.isNotEmpty &&
           overviewDate != _defaultVersionDate) {
@@ -837,6 +924,9 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
                   recentTargets: _resolveRecentTargets(overview),
                   expandedCategories: _expandedCategories,
                   isTargetEnabled: isOffline ? _isTargetAvailableOffline : null,
+                  offlineProbe: isOffline
+                      ? _offlineProbeForTarget
+                      : null,
                   onToggleCategory: (category) {
                     _toggleCatalogCategory(category);
                     setSheetState(() {});
@@ -954,6 +1044,7 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
                 overview: overview,
                 selection: current,
                 weekStart: weekStart,
+                selectedBadge: _weekSelection.resolveBadge(plan.weekBadge),
                 isTargetEnabled: _isOfflineNow
                     ? _isTargetAvailableOffline
                     : null,
@@ -1092,37 +1183,6 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
     }
 
     if (plan == null) {
-      final hasAnyTarget =
-          _defaultTargetFor(
-            overview,
-            AppLocalizations.of(context).teacherTimetableOwnPlan,
-          ) !=
-          null;
-      if (target == null && !hasAnyTarget) {
-        return RefreshIndicator(
-          onRefresh: _refreshAll,
-          child: CustomScrollView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            slivers: [
-              SliverFillRemaining(
-                child: Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.event_busy_outlined, size: 52),
-                      const SizedBox(height: 12),
-                      Text(
-                        AppLocalizations.of(context).noEntries,
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      }
       return const Center(child: CircularProgressIndicator());
     }
 
@@ -1322,12 +1382,13 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
   }) {
     final l10n = AppLocalizations.of(context);
     final hasAnyPlanChoices =
+        overview.canViewOtherTeachers ||
         (ownTarget != null ? 1 : 0) +
-            overview.teachers.length +
-            overview.classes.length +
-            overview.rooms.length +
-            overview.breakSupervisions.length >
-        1;
+                overview.teachers.length +
+                overview.classes.length +
+                overview.rooms.length +
+                overview.breakSupervisions.length >
+            1;
 
     return Scaffold(
       appBar: AppBar(
@@ -1478,6 +1539,9 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
                 overview: overview,
                 selection: displayedSelection,
                 weekStart: weekStart,
+                selectedBadge: _weekSelection.resolveBadge(
+                  displayedPlan.weekBadge,
+                ),
                 isTargetEnabled: isOffline ? _isTargetAvailableOffline : null,
                 isOffline: isOffline,
                 onSelectSibling: (sib) => setState(() {
@@ -1521,6 +1585,9 @@ class _TeacherTimetableViewState extends ConsumerState<TeacherTimetableView>
                       expandedCategories: _expandedCategories,
                       isTargetEnabled: isOffline
                           ? _isTargetAvailableOffline
+                          : null,
+                      offlineProbe: isOffline
+                          ? _offlineProbeForTarget
                           : null,
                       onToggleCategory: _toggleCatalogCategory,
                       onSelectTarget: (target) => unawaited(

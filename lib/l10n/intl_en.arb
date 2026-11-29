@@ -653,5 +653,13 @@
   "teacherTimetableTypeTeacher": "Teacher",
   "teacherTimetableTypeClass": "Class",
   "teacherTimetableTypeRoom": "Room",
-  "teacherTimetableTypeBreakSupervision": "Break supervision"
+  "teacherTimetableTypeBreakSupervision": "Break supervision",
+  "teacherTimetableOpenTeacherDirect": "Open teacher \"{code}\" directly",
+  "@teacherTimetableOpenTeacherDirect": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  }
 }

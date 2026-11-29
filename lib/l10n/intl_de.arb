@@ -641,5 +641,13 @@
   "teacherTimetableTypeTeacher": "Lehrkraft",
   "teacherTimetableTypeClass": "Klasse",
   "teacherTimetableTypeRoom": "Raum",
-  "teacherTimetableTypeBreakSupervision": "Pausenaufsicht"
+  "teacherTimetableTypeBreakSupervision": "Pausenaufsicht",
+  "teacherTimetableOpenTeacherDirect": "Lehrkraft „{code}“ direkt öffnen",
+  "@teacherTimetableOpenTeacherDirect": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  }
 }

@@ -32,10 +32,14 @@ class TeacherTimetableTarget {
 class TeacherEntrySelection {
   final int dayColumnIndex;
   final TeacherTimetableEntry entry;
+  final TeacherTimetableEntry? pairedRegular;
+  final List<TeacherTimetableEntry> additionalChanges;
 
   const TeacherEntrySelection({
     required this.dayColumnIndex,
     required this.entry,
+    this.pairedRegular,
+    this.additionalChanges = const [],
   });
 
   @override
@@ -46,6 +50,357 @@ class TeacherEntrySelection {
 
   @override
   int get hashCode => Object.hash(dayColumnIndex, entry.id);
+}
+
+/// A timetable entry prepared for display in the grid or agenda list.
+///
+/// When a `substitutionChanged` entry uniquely matches a `regular` lesson on
+/// the displayed day, the duplicate `regular` card is folded into
+/// [pairedRegular] so only a single entry is rendered in the time slot.
+class TeacherDisplayEntry {
+  final TeacherTimetableEntry entry;
+  final TeacherTimetableEntry? pairedRegular;
+  final List<TeacherTimetableEntry> additionalChanges;
+
+  const TeacherDisplayEntry({
+    required this.entry,
+    this.pairedRegular,
+    this.additionalChanges = const [],
+  });
+
+  bool get isMergedCancellation =>
+      entry.kind == TeacherTimetableEntryKind.substitutionChanged &&
+      pairedRegular != null;
+}
+
+/// Returns `true` when [embeddedDate] (e.g. `"26.11.2026"`, `"26.11.26"`,
+/// `"23.11."`) matches [displayedDay]. Returns `true` when [embeddedDate] is
+/// null or empty (no date restriction). Returns `false` for unparseable dates.
+bool matchesDisplayedDay(String? embeddedDate, DateTime displayedDay) {
+  final raw = embeddedDate?.trim() ?? '';
+  if (raw.isEmpty) return true;
+  final match = RegExp(
+    r'^(\d{1,2})\.(\d{1,2})\.(?:(\d{2}|\d{4}))?$',
+  ).firstMatch(raw);
+  if (match == null) return false;
+  final day = int.tryParse(match.group(1)!);
+  final month = int.tryParse(match.group(2)!);
+  if (day == null || month == null) return false;
+  if (day != displayedDay.day || month != displayedDay.month) return false;
+  final yearStr = match.group(3);
+  if (yearStr == null) return true;
+  final parsedYear = int.tryParse(yearStr);
+  if (parsedYear == null) return false;
+  final fullYear = yearStr.length == 2 ? 2000 + parsedYear : parsedYear;
+  return fullYear == displayedDay.year;
+}
+
+/// Shortens a full German date (`"26.11.2026"` -> `"26.11."`) for narrow grid
+/// eyebrows while leaving shorter or non-standard strings intact.
+String compactEmbeddedDate(String raw) {
+  final trimmed = raw.trim();
+  final match = RegExp(r'^(\d{1,2}\.\d{1,2}\.)\d{2,4}$').firstMatch(trimmed);
+  return match != null ? match.group(1)! : trimmed;
+}
+
+Set<String> _normalizedSet(Iterable<String> values) => {
+  for (final v in values)
+    if (v.trim().isNotEmpty) v.trim().toLowerCase(),
+};
+
+bool _hasIntersection(Set<String> a, Set<String> b) {
+  if (a.isEmpty || b.isEmpty) return false;
+  for (final item in a) {
+    if (b.contains(item)) return true;
+  }
+  return false;
+}
+
+/// Pairs `substitutionChanged` entries that apply to [displayedDay] with their
+/// uniquely matching `regular` lesson in the same `(hourIndex, duration)` slot.
+///
+/// Paired `regular` entries are folded into [TeacherDisplayEntry.pairedRegular]
+/// instead of rendering as a duplicate side-by-side card. Multiple changes
+/// targeting the same `regular` lesson are grouped into
+/// [TeacherDisplayEntry.additionalChanges]. Ambiguous matches, unequal spans,
+/// and changes for other dates remain separate.
+List<TeacherDisplayEntry> mergeTeacherDaySubstitutions(
+  List<TeacherTimetableEntry> entries, {
+  required DateTime displayedDay,
+  String? preferredWeekBadge,
+}) {
+  final regularEntries = <TeacherTimetableEntry>[
+    for (final e in entries)
+      if (e.kind == TeacherTimetableEntryKind.regular) e,
+  ];
+  if (regularEntries.isEmpty) {
+    return [for (final e in entries) TeacherDisplayEntry(entry: e)];
+  }
+
+  final normalizedPreferredBadge = preferredWeekBadge?.trim().toLowerCase();
+  final changesByRegularId = <String, List<TeacherTimetableEntry>>{};
+  final matchedChangeToRegular = <String, TeacherTimetableEntry>{};
+
+  for (final sub in entries) {
+    if (sub.kind != TeacherTimetableEntryKind.substitutionChanged) continue;
+    if (!matchesDisplayedDay(sub.embeddedDate, displayedDay)) continue;
+
+    final subSubject = sub.subject?.trim().toLowerCase() ?? '';
+    final subRoom = sub.room?.trim().toLowerCase() ?? '';
+    final subClasses = _normalizedSet(sub.classes);
+    final subBadge = sub.badge?.trim().toLowerCase() ?? '';
+
+    var candidates = <TeacherTimetableEntry>[];
+    for (final reg in regularEntries) {
+      if (reg.hourIndex != sub.hourIndex || reg.duration != sub.duration) {
+        continue;
+      }
+      final regClasses = _normalizedSet(reg.classes);
+      final regBadge = reg.badge?.trim().toLowerCase() ?? '';
+      if ((subClasses.isNotEmpty &&
+              regClasses.isNotEmpty &&
+              !_hasIntersection(subClasses, regClasses)) ||
+          (subBadge.isNotEmpty && regBadge.isNotEmpty && subBadge != regBadge)) {
+        continue;
+      }
+      final regSubject = reg.subject?.trim().toLowerCase() ?? '';
+      if (subSubject.isNotEmpty && regSubject.isNotEmpty) {
+        if (subSubject == regSubject) candidates.add(reg);
+      } else {
+        // Fallback when subject is missing: require class overlap or room match.
+        final regRoom = reg.room?.trim().toLowerCase() ?? '';
+        if (_hasIntersection(subClasses, regClasses) ||
+            (subRoom.isNotEmpty && subRoom == regRoom)) {
+          candidates.add(reg);
+        }
+      }
+    }
+
+    if (candidates.length > 1 && subClasses.isNotEmpty) {
+      final byClass = [
+        for (final reg in candidates)
+          if (_hasIntersection(subClasses, _normalizedSet(reg.classes))) reg,
+      ];
+      if (byClass.isNotEmpty) candidates = byClass;
+    }
+
+    if (candidates.length > 1 && subRoom.isNotEmpty) {
+      final byRoom = [
+        for (final reg in candidates)
+          if ((reg.room?.trim().toLowerCase() ?? '') == subRoom) reg,
+      ];
+      if (byRoom.isNotEmpty) candidates = byRoom;
+    }
+
+    final matchingBadge = subBadge.isNotEmpty
+        ? subBadge
+        : normalizedPreferredBadge;
+    if (candidates.length > 1 &&
+        matchingBadge != null &&
+        matchingBadge.isNotEmpty) {
+      final byBadge = [
+        for (final reg in candidates)
+          if ((reg.badge?.trim().toLowerCase() ?? '') ==
+              matchingBadge)
+            reg,
+      ];
+      if (byBadge.isNotEmpty) candidates = byBadge;
+    }
+
+    if (candidates.length == 1) {
+      final matched = candidates.single;
+      changesByRegularId.putIfAbsent(matched.id, () => []).add(sub);
+      matchedChangeToRegular[sub.id] = matched;
+    }
+  }
+
+  if (changesByRegularId.isEmpty) {
+    return [for (final e in entries) TeacherDisplayEntry(entry: e)];
+  }
+
+  final consumedChangeIds = <String>{};
+  final result = <TeacherDisplayEntry>[];
+
+  for (final e in entries) {
+    if (e.kind == TeacherTimetableEntryKind.regular &&
+        changesByRegularId.containsKey(e.id)) {
+      // Replaced by its paired substitutionChanged entry below.
+      continue;
+    }
+    if (consumedChangeIds.contains(e.id)) continue;
+
+    final pairedRegular = matchedChangeToRegular[e.id];
+    if (pairedRegular != null) {
+      final group = changesByRegularId[pairedRegular.id]!;
+      for (final c in group) {
+        consumedChangeIds.add(c.id);
+      }
+      result.add(
+        TeacherDisplayEntry(
+          entry: group.first,
+          pairedRegular: pairedRegular,
+          additionalChanges: group.length > 1
+              ? List.unmodifiable(group.sublist(1))
+              : const [],
+        ),
+      );
+      continue;
+    }
+
+    result.add(TeacherDisplayEntry(entry: e));
+  }
+
+  return result;
+}
+
+/// Match against the full day so the display filter cannot change which
+/// lesson a substitution belongs to.
+List<TeacherDisplayEntry> teacherDisplayEntriesForDay(
+  List<TeacherTimetableEntry> entries, {
+  required DateTime displayedDay,
+  String? planWeekBadge,
+  String? selectedBadge,
+}) {
+  final merged = mergeTeacherDaySubstitutions(
+    entries,
+    displayedDay: displayedDay,
+    preferredWeekBadge: planWeekBadge,
+  );
+  final badge = selectedBadge?.trim() ?? '';
+  if (badge.isEmpty) return merged;
+
+  return [
+    for (final display in merged)
+      if (display.pairedRegular case final regular?)
+        if (_isVisibleForBadge(regular, badge))
+          display
+        else ...[
+          TeacherDisplayEntry(entry: display.entry),
+          for (final change in display.additionalChanges)
+            TeacherDisplayEntry(entry: change),
+        ]
+      else if (_isVisibleForBadge(display.entry, badge))
+        display,
+  ];
+}
+
+String? _readRawQueryParam(Uri uri, String key) {
+  final rawQuery = uri.query;
+  if (rawQuery.isEmpty) return null;
+  for (final part in rawQuery.split('&')) {
+    if (part.isEmpty) continue;
+    final eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.substring(0, eq) == key) {
+      final rawVal = part.substring(eq + 1);
+      String decoded;
+      try {
+        decoded = Uri.decodeQueryComponent(rawVal);
+      } on FormatException {
+        decoded = rawVal;
+      }
+      final trimmed = decoded.trim();
+      return trimmed.isEmpty ? null : trimmed;
+    }
+  }
+  return null;
+}
+
+/// Safely reads the `e` (exemplar) query parameter without invoking
+/// [Uri.queryParameters], which throws [FormatException] on non-UTF-8
+/// percent-encoding emitted by SPH (e.g. `M%FCller`).
+String? readTimetableExemplarParam(Uri uri) => _readRawQueryParam(uri, 'e');
+
+/// Safely reads the `date` query parameter without invoking
+/// [Uri.queryParameters].
+String? readTimetableDateParam(Uri uri) => _readRawQueryParam(uri, 'date');
+
+/// Builds the "My timetable" target for [overview].
+///
+/// Prefers the portal-provided [TeacherTimetableOverview.ownTimetableUrl] to
+/// preserve existing cache keys, and falls back to `stundenplan.php?a=detail`
+/// when SPH omits the button (e.g. for teachers without regular lessons).
+TeacherTimetableTarget buildOwnTeacherTarget(
+  TeacherTimetableOverview overview,
+  String ownLabel,
+) {
+  final url =
+      overview.ownTimetableUrl ??
+      Uri.https('start.schulportal.hessen.de', '/stundenplan.php', const {
+        'a': 'detail',
+      });
+  return TeacherTimetableTarget(
+    isOwn: true,
+    displayLabel: ownLabel,
+    // Keep reference.label locale-independent so cached own plans stay
+    // reachable across app language changes.
+    reference: TeacherTimetableReference(
+      category: TeacherTimetableCategory.teacher,
+      id: '',
+      label: '',
+      url: url,
+    ),
+  );
+}
+
+/// Returns `true` if [raw] looks like a valid teacher Kürzel (non-empty,
+/// single token without whitespace or control characters).
+bool isValidCustomTeacherCode(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed.length > 40) return false;
+  return !RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(trimmed);
+}
+
+/// Returns `true` when [id] is a reliable teacher Kürzel (not a multi-word
+/// page title fallback from `parsePlanDocument`).
+bool isReliableTeacherCode(String? id) {
+  if (id == null) return false;
+  final trimmed = id.trim();
+  return trimmed.isNotEmpty && !RegExp(r'\s').hasMatch(trimmed);
+}
+
+/// Builds a deterministic [TeacherTimetableTarget] for a teacher Kürzel that
+/// may not appear in [overview.teachers] (e.g. a substitute teacher).
+TeacherTimetableTarget buildCustomTeacherTarget(
+  String code,
+  TeacherTimetableOverview overview,
+) {
+  final trimmed = code.trim();
+  String? exemplar;
+  String? date;
+
+  final contextUrls = <Uri>[
+    for (final ref in overview.teachers) ref.url,
+    if (overview.ownTimetableUrl != null) overview.ownTimetableUrl!,
+    for (final ref in overview.classes) ref.url,
+    for (final ref in overview.rooms) ref.url,
+    for (final ref in overview.breakSupervisions) ref.url,
+  ];
+  for (final uri in contextUrls) {
+    exemplar ??= readTimetableExemplarParam(uri);
+    date ??= readTimetableDateParam(uri);
+    if (exemplar != null && date != null) break;
+  }
+
+  final params = <String, String>{
+    'a': 'detail',
+    'e': ?exemplar,
+    't': trimmed,
+    'date': ?date,
+  };
+  final url = Uri.https(
+    'start.schulportal.hessen.de',
+    '/stundenplan.php',
+    params,
+  );
+  return TeacherTimetableTarget(
+    reference: TeacherTimetableReference(
+      category: TeacherTimetableCategory.teacher,
+      id: trimmed,
+      label: trimmed,
+      url: url,
+    ),
+  );
 }
 
 enum TeacherGridRowKind { lesson, pause }
@@ -151,6 +506,7 @@ TeacherCellPresentation formatTeacherCell(
   required String fallbackSubstitution,
   String? fallbackSubstitutionChanged,
   String Function(String badge)? weekBadgeLabel,
+  bool compactDate = false,
 }) {
   if (entry.isBreakSupervision) {
     final main = viewCategory == TeacherTimetableCategory.breakSupervision
@@ -163,7 +519,10 @@ TeacherCellPresentation formatTeacherCell(
   }
 
   if (entry.isRoomBooking) {
-    final date = entry.embeddedDate?.trim();
+    final rawDate = entry.embeddedDate?.trim();
+    final date = (rawDate != null && rawDate.isNotEmpty)
+        ? (compactDate ? compactEmbeddedDate(rawDate) : rawDate)
+        : null;
     final eyebrow = (date != null && date.isNotEmpty) ? 'R&M $date' : 'R&M';
     final main = viewCategory == TeacherTimetableCategory.room
         ? (entry.teachers.isNotEmpty
@@ -189,7 +548,10 @@ TeacherCellPresentation formatTeacherCell(
   }
 
   if (entry.isEmbeddedSubstitution) {
-    final date = entry.embeddedDate?.trim();
+    final rawDate = entry.embeddedDate?.trim();
+    final date = (rawDate != null && rawDate.isNotEmpty)
+        ? (compactDate ? compactEmbeddedDate(rawDate) : rawDate)
+        : null;
     final isAdded = entry.kind == TeacherTimetableEntryKind.substitutionAdded;
     final eyebrow = (date != null && date.isNotEmpty)
         ? (isAdded ? '+$date' : '−$date')
@@ -280,6 +642,7 @@ class TeacherStaticAttribute {
 ({List<TeacherCrossLink> links, List<TeacherStaticAttribute> attributes})
 resolveEntryMetadata({
   required TeacherTimetableEntry entry,
+  TeacherTimetableEntry? pairedRegular,
   required TeacherTimetablePlan plan,
   required TeacherTimetableOverview overview,
   required String openRoomPlanLabel,
@@ -287,6 +650,15 @@ resolveEntryMetadata({
   final links = <TeacherCrossLink>[];
   final attributes = <TeacherStaticAttribute>[];
   final seenKeys = <String>{};
+  final seenAttrs = <String>{};
+
+  void addAttribute(TeacherStaticAttribute attr) {
+    final attrKey =
+        '${attr.category?.name ?? ''}|${attr.isCourse}|${attr.text.trim().toLowerCase()}';
+    if (seenAttrs.add(attrKey)) {
+      attributes.add(attr);
+    }
+  }
 
   TeacherTimetableReference? findRef(
     TeacherTimetableCategory category,
@@ -334,82 +706,89 @@ resolveEntryMetadata({
     }
   }
 
-  if (plan.category != TeacherTimetableCategory.schoolClass) {
-    for (final cls in entry.classes) {
-      final ref = findRef(TeacherTimetableCategory.schoolClass, cls);
+  void collectFrom(TeacherTimetableEntry source) {
+    if (plan.category != TeacherTimetableCategory.schoolClass) {
+      for (final cls in source.classes) {
+        final ref = findRef(TeacherTimetableCategory.schoolClass, cls);
+        if (ref != null) {
+          addLink(TeacherTimetableCategory.schoolClass, cls, ref);
+        } else if (cls.trim().isNotEmpty) {
+          addAttribute(
+            TeacherStaticAttribute(
+              category: TeacherTimetableCategory.schoolClass,
+              text: cls.trim(),
+            ),
+          );
+        }
+      }
+    }
+
+    if (plan.category != TeacherTimetableCategory.room &&
+        source.room != null &&
+        source.room!.trim().isNotEmpty) {
+      final roomName = source.room!.trim();
+      final ref = findRef(TeacherTimetableCategory.room, roomName);
       if (ref != null) {
-        addLink(TeacherTimetableCategory.schoolClass, cls, ref);
-      } else if (cls.trim().isNotEmpty) {
-        attributes.add(
+        addLink(
+          TeacherTimetableCategory.room,
+          source.isRoomBooking ? openRoomPlanLabel : roomName,
+          ref,
+        );
+      } else {
+        addAttribute(
           TeacherStaticAttribute(
-            category: TeacherTimetableCategory.schoolClass,
-            text: cls.trim(),
+            category: TeacherTimetableCategory.room,
+            text: roomName,
           ),
         );
       }
     }
-  }
 
-  if (plan.category != TeacherTimetableCategory.room &&
-      entry.room != null &&
-      entry.room!.trim().isNotEmpty) {
-    final roomName = entry.room!.trim();
-    final ref = findRef(TeacherTimetableCategory.room, roomName);
-    if (ref != null) {
-      addLink(
-        TeacherTimetableCategory.room,
-        entry.isRoomBooking ? openRoomPlanLabel : roomName,
-        ref,
-      );
-    } else {
-      attributes.add(
-        TeacherStaticAttribute(
-          category: TeacherTimetableCategory.room,
-          text: roomName,
-        ),
-      );
+    if (plan.category != TeacherTimetableCategory.teacher) {
+      for (final teacher in source.teachers) {
+        final ref = findRef(TeacherTimetableCategory.teacher, teacher);
+        if (ref != null) {
+          addLink(TeacherTimetableCategory.teacher, ref.label, ref);
+        } else if (teacher.trim().isNotEmpty) {
+          addAttribute(
+            TeacherStaticAttribute(
+              category: TeacherTimetableCategory.teacher,
+              text: teacher.trim(),
+            ),
+          );
+        }
+      }
     }
-  }
 
-  if (plan.category != TeacherTimetableCategory.teacher) {
-    for (final teacher in entry.teachers) {
-      final ref = findRef(TeacherTimetableCategory.teacher, teacher);
+    if (plan.category != TeacherTimetableCategory.breakSupervision &&
+        source.supervisionLocation != null &&
+        source.supervisionLocation!.trim().isNotEmpty) {
+      final loc = source.supervisionLocation!.trim();
+      final ref = findRef(TeacherTimetableCategory.breakSupervision, loc);
       if (ref != null) {
-        addLink(TeacherTimetableCategory.teacher, ref.label, ref);
-      } else if (teacher.trim().isNotEmpty) {
-        attributes.add(
+        addLink(TeacherTimetableCategory.breakSupervision, loc, ref);
+      } else if (!source.isBreakSupervision) {
+        addAttribute(
           TeacherStaticAttribute(
-            category: TeacherTimetableCategory.teacher,
-            text: teacher.trim(),
+            category: TeacherTimetableCategory.breakSupervision,
+            text: loc,
           ),
         );
       }
     }
-  }
 
-  if (plan.category != TeacherTimetableCategory.breakSupervision &&
-      entry.supervisionLocation != null &&
-      entry.supervisionLocation!.trim().isNotEmpty) {
-    final loc = entry.supervisionLocation!.trim();
-    final ref = findRef(TeacherTimetableCategory.breakSupervision, loc);
-    if (ref != null) {
-      addLink(TeacherTimetableCategory.breakSupervision, loc, ref);
-    } else if (!entry.isBreakSupervision) {
-      attributes.add(
-        TeacherStaticAttribute(
-          category: TeacherTimetableCategory.breakSupervision,
-          text: loc,
-        ),
-      );
+    if (source.course != null && source.course!.trim().isNotEmpty) {
+      final courseText = source.course!.trim();
+      final subjectText = source.subject?.trim().toLowerCase() ?? '';
+      if (courseText.toLowerCase() != subjectText) {
+        addAttribute(TeacherStaticAttribute(text: courseText, isCourse: true));
+      }
     }
   }
 
-  if (entry.course != null && entry.course!.trim().isNotEmpty) {
-    final courseText = entry.course!.trim();
-    final subjectText = entry.subject?.trim().toLowerCase() ?? '';
-    if (courseText.toLowerCase() != subjectText) {
-      attributes.add(TeacherStaticAttribute(text: courseText, isCourse: true));
-    }
+  collectFrom(entry);
+  if (pairedRegular != null) {
+    collectFrom(pairedRegular);
   }
 
   return (links: links, attributes: attributes);
@@ -447,19 +826,20 @@ List<TeacherTimetableEntry> filterTeacherDayByBadge(
   List<TeacherTimetableEntry> entries,
   String? selectedBadge,
 ) {
-  if (selectedBadge == null || selectedBadge.trim().isEmpty) return entries;
-  final target = selectedBadge.trim();
+  final badge = selectedBadge?.trim() ?? '';
+  if (badge.isEmpty) return entries;
   return [
-    for (final e in entries)
-      if (e.isBreakSupervision ||
-          e.isEmbeddedSubstitution ||
-          e.isRoomBooking ||
-          e.badge == null ||
-          e.badge!.trim().isEmpty ||
-          e.badge!.trim() == target)
-        e,
+    for (final entry in entries)
+      if (_isVisibleForBadge(entry, badge)) entry,
   ];
 }
+
+bool _isVisibleForBadge(TeacherTimetableEntry entry, String badge) =>
+    entry.isBreakSupervision ||
+    entry.isEmbeddedSubstitution ||
+    entry.isRoomBooking ||
+    (entry.badge?.trim().isEmpty ?? true) ||
+    entry.badge?.trim() == badge;
 
 /// Collects all distinct week badges present in [plan].
 List<String> collectTeacherWeekBadges(TeacherTimetablePlan plan) {
