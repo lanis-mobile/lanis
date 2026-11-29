@@ -116,6 +116,18 @@ bool _hasIntersection(Set<String> a, Set<String> b) {
   return false;
 }
 
+final _teacherCodePattern = RegExp(
+  r'^[\p{L}\p{N}][\p{L}\p{N}_.-]*$',
+  unicode: true,
+);
+
+Set<String> _knownTeacherCodes(List<String> teachers) {
+  final codes = _normalizedSet(teachers);
+  // Plain-text labels can include names or grouped teachers. Treat a list
+  // containing those labels as unknown for a code-based conflict check.
+  return codes.every(_teacherCodePattern.hasMatch) ? codes : const {};
+}
+
 /// Pairs `substitutionChanged` entries that apply to [displayedDay] with their
 /// uniquely matching `regular` lesson in the same `(hourIndex, duration)` slot.
 ///
@@ -124,6 +136,8 @@ bool _hasIntersection(Set<String> a, Set<String> b) {
 /// targeting the same `regular` lesson are grouped into
 /// [TeacherDisplayEntry.additionalChanges]. Ambiguous matches, unequal spans,
 /// and changes for other dates remain separate.
+/// An unbadged change inherits [preferredWeekBadge] only when it has a date
+/// that matches [displayedDay].
 List<TeacherDisplayEntry> mergeTeacherDaySubstitutions(
   List<TeacherTimetableEntry> entries, {
   required DateTime displayedDay,
@@ -137,18 +151,23 @@ List<TeacherDisplayEntry> mergeTeacherDaySubstitutions(
     return [for (final e in entries) TeacherDisplayEntry(entry: e)];
   }
 
-  final normalizedPreferredBadge = preferredWeekBadge?.trim().toLowerCase();
+  final planBadge = preferredWeekBadge?.trim().toLowerCase() ?? '';
   final changesByRegularId = <String, List<TeacherTimetableEntry>>{};
   final matchedChangeToRegular = <String, TeacherTimetableEntry>{};
 
   for (final sub in entries) {
     if (sub.kind != TeacherTimetableEntryKind.substitutionChanged) continue;
-    if (!matchesDisplayedDay(sub.embeddedDate, displayedDay)) continue;
+    final date = sub.embeddedDate?.trim() ?? '';
+    if (!matchesDisplayedDay(date, displayedDay)) continue;
 
     final subSubject = sub.subject?.trim().toLowerCase() ?? '';
     final subRoom = sub.room?.trim().toLowerCase() ?? '';
     final subClasses = _normalizedSet(sub.classes);
-    final subBadge = sub.badge?.trim().toLowerCase() ?? '';
+    final subTeachers = _knownTeacherCodes(sub.teachers);
+    final explicitBadge = sub.badge?.trim().toLowerCase() ?? '';
+    final matchingBadge = explicitBadge.isNotEmpty
+        ? explicitBadge
+        : (date.isNotEmpty ? planBadge : '');
 
     var candidates = <TeacherTimetableEntry>[];
     for (final reg in regularEntries) {
@@ -156,11 +175,17 @@ List<TeacherDisplayEntry> mergeTeacherDaySubstitutions(
         continue;
       }
       final regClasses = _normalizedSet(reg.classes);
+      final regTeachers = _knownTeacherCodes(reg.teachers);
       final regBadge = reg.badge?.trim().toLowerCase() ?? '';
       if ((subClasses.isNotEmpty &&
               regClasses.isNotEmpty &&
               !_hasIntersection(subClasses, regClasses)) ||
-          (subBadge.isNotEmpty && regBadge.isNotEmpty && subBadge != regBadge)) {
+          (subTeachers.isNotEmpty &&
+              regTeachers.isNotEmpty &&
+              !_hasIntersection(subTeachers, regTeachers)) ||
+          (matchingBadge.isNotEmpty &&
+              regBadge.isNotEmpty &&
+              matchingBadge != regBadge)) {
         continue;
       }
       final regSubject = reg.subject?.trim().toLowerCase() ?? '';
@@ -192,17 +217,10 @@ List<TeacherDisplayEntry> mergeTeacherDaySubstitutions(
       if (byRoom.isNotEmpty) candidates = byRoom;
     }
 
-    final matchingBadge = subBadge.isNotEmpty
-        ? subBadge
-        : normalizedPreferredBadge;
-    if (candidates.length > 1 &&
-        matchingBadge != null &&
-        matchingBadge.isNotEmpty) {
+    if (candidates.length > 1 && matchingBadge.isNotEmpty) {
       final byBadge = [
         for (final reg in candidates)
-          if ((reg.badge?.trim().toLowerCase() ?? '') ==
-              matchingBadge)
-            reg,
+          if (reg.badge?.trim().toLowerCase() == matchingBadge) reg,
       ];
       if (byBadge.isNotEmpty) candidates = byBadge;
     }

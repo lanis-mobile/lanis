@@ -739,6 +739,74 @@ void main() {
       },
     );
 
+    test('cancellation only merges with a compatible known teacher', () {
+      final regular = _entry(id: 'regular', teachers: ['ABC']);
+      final day = DateTime(2026, 11, 23);
+      TeacherTimetableEntry cancellation(List<String> teachers) => _entry(
+        id: 'cancellation',
+        kind: TeacherTimetableEntryKind.substitutionChanged,
+        teachers: teachers,
+        embeddedDate: '23.11.2026',
+      );
+
+      final differentTeacher = cancellation(['XYZ']);
+      final separate = teacherDisplayEntriesForDay([
+        regular,
+        differentTeacher,
+      ], displayedDay: day);
+      expect(separate.map((entry) => entry.entry), [regular, differentTeacher]);
+
+      for (final teachers in [
+        [' abc ', 'XYZ'],
+        ['Example Teacher'],
+        <String>[],
+      ]) {
+        final change = cancellation(teachers);
+        final paired = teacherDisplayEntriesForDay([
+          regular,
+          change,
+        ], displayedDay: day);
+        expect(paired.single.entry, same(change));
+        expect(paired.single.pairedRegular, same(regular));
+      }
+    });
+
+    test('dated cancellation cannot consume a different week in All weeks', () {
+      final regularB = _entry(id: 'regular-b', badge: 'B');
+      final day = DateTime(2026, 11, 23);
+      final cancellation = _entry(
+        id: 'cancellation',
+        kind: TeacherTimetableEntryKind.substitutionChanged,
+        embeddedDate: '23.11.2026',
+      );
+      final separate = teacherDisplayEntriesForDay(
+        [regularB, cancellation],
+        displayedDay: day,
+        planWeekBadge: ' A ',
+      );
+      expect(separate.map((entry) => entry.entry), [regularB, cancellation]);
+
+      final explicitB = _entry(
+        id: 'explicit-b',
+        kind: TeacherTimetableEntryKind.substitutionChanged,
+        embeddedDate: '23.11.2026',
+        badge: 'B',
+      );
+      final weekly = _entry(id: 'every-week');
+      for (final (regular, change) in [
+        (regularB, explicitB),
+        (weekly, cancellation),
+      ]) {
+        final paired = teacherDisplayEntriesForDay(
+          [regular, change],
+          displayedDay: day,
+          planWeekBadge: 'A',
+        );
+        expect(paired.single.entry, same(change));
+        expect(paired.single.pairedRegular, same(regular));
+      }
+    });
+
     testWidgets('catalog panel offers direct Kürzel lookup for unlisted teachers and hides it for exact matches or restricted accounts', (tester) async {
       final overview = TeacherTimetableOverview(
         teachers: [
