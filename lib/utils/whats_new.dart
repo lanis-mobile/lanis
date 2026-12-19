@@ -26,6 +26,11 @@ const _fdroidInstallers = {
   'de.izzysoft.fdroid',
 };
 
+final _semverVersionRe = RegExp(
+  r'^v?\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?(?:\+\d+)?$',
+  caseSensitive: false,
+);
+
 UpdateChannel? _resolveUpdateChannel(String? installerStore) {
   if (Platform.isIOS) return UpdateChannel.appStore;
   if (!Platform.isAndroid) return null;
@@ -147,10 +152,7 @@ void showUpdateInfoIfRequired(BuildContext context) async {
     UpdateChannel.github => versions.githubLatestVersion,
   };
 
-  if (targetVersion == null ||
-      targetVersion.isEmpty ||
-      targetVersion == 'unknown' ||
-      !targetVersion.contains('.')) {
+  if (targetVersion == null || !_semverVersionRe.hasMatch(targetVersion.trim())) {
     return;
   }
 

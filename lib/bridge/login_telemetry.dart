@@ -110,7 +110,7 @@ Future<AvailableVersions?> getAvailableVersions() async {
     if (parsed != null) {
       _cacheAvailableVersions(parsed);
     }
-    return parsed;
+    return _cachedAvailableVersions ?? parsed;
   } on Exception catch (e) {
     logger.w('Failed to fetch available versions from orion: $e');
     return cached;
