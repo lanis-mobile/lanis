@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,28 +7,73 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:liblanis/liblanis.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:lanis/bridge/login_telemetry.dart';
 import 'package:lanis/utils/logger.dart';
 import 'package:lanis/utils/root_nav.dart';
 import 'package:lanis/utils/safe_launch.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:lanis/generated/l10n.dart';
 
+enum UpdateChannel { playStore, izzyOnDroid, appStore, github }
+
+const _fdroidInstallers = {
+  'org.fdroid.fdroid',
+  'org.fdroid.basic',
+  'com.looker.droidify',
+  'com.looker.droidify.debug',
+  'com.machiav3lli.fdroid',
+  'nya.kitsunyan.foxydroid',
+  'de.izzysoft.fdroid',
+};
+
+final _semverVersionRe = RegExp(
+  r'^v?\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?(?:\+\d+)?$',
+  caseSensitive: false,
+);
+
+UpdateChannel? _resolveUpdateChannel(String? installerStore) {
+  if (Platform.isIOS) return UpdateChannel.appStore;
+  if (!Platform.isAndroid) return null;
+  if (installerStore == 'com.android.vending') return UpdateChannel.playStore;
+  if (installerStore != null && _fdroidInstallers.contains(installerStore)) {
+    return UpdateChannel.izzyOnDroid;
+  }
+  return UpdateChannel.github;
+}
+
 int compareVersions(String version1, String version2) {
-  List<int> v1 = version1
-      .replaceFirst('v', '')
-      .split(RegExp(r'[.+]'))
-      .map(int.parse)
+  final cleaned1 = version1.trim().replaceFirst(RegExp(r'^v', caseSensitive: false), '');
+  final cleaned2 = version2.trim().replaceFirst(RegExp(r'^v', caseSensitive: false), '');
+
+  final split1 = cleaned1.split('+');
+  final split2 = cleaned2.split('+');
+
+  final semver1 = split1[0]
+      .split('-')[0]
+      .split('.')
+      .map((part) => int.tryParse(part) ?? 0)
       .toList();
-  List<int> v2 = version2
-      .replaceFirst('v', '')
-      .split(RegExp(r'[.+]'))
-      .map(int.parse)
+  final semver2 = split2[0]
+      .split('-')[0]
+      .split('.')
+      .map((part) => int.tryParse(part) ?? 0)
       .toList();
 
-  for (int i = 0; i < v1.length; i++) {
-    if (v1[i] > v2[i]) return 1;
-    if (v1[i] < v2[i]) return -1;
+  final maxLen = max(semver1.length, semver2.length);
+  for (int i = 0; i < maxLen; i++) {
+    final a = i < semver1.length ? semver1[i] : 0;
+    final b = i < semver2.length ? semver2[i] : 0;
+    if (a != b) return a.compareTo(b);
   }
+
+  if (split1.length > 1 && split2.length > 1) {
+    final build1 = int.tryParse(split1[1]);
+    final build2 = int.tryParse(split2[1]);
+    if (build1 != null && build2 != null && build1 != build2) {
+      return build1.compareTo(build2);
+    }
+  }
+
   return 0;
 }
 
@@ -70,35 +116,25 @@ Future<ReleaseNotesScreen?> showLocalUpdateInfo(
 
 void showUpdateInfoIfRequired(BuildContext context) async {
   final PackageInfo packageInfo = await PackageInfo.fromPlatform();
-  if (packageInfo.installerStore != "com.google.vending" &&
-      packageInfo.installerStore != null &&
-      Platform.isAndroid) {
-    logger.i(
-      "App was installed by: \"${packageInfo.installerStore}\"! Skipping version check.",
-    );
+  final UpdateChannel? channel = _resolveUpdateChannel(
+    packageInfo.installerStore,
+  );
+  if (channel == null) {
+    logger.i('Unsupported platform for update checks. Skipping.');
     return;
   }
   if (!context.mounted) return;
   final shared = ProviderScope.containerOf(
     context,
   ).read(sharedOverAccountSettingsProvider);
-  final latestReleaseInfo = await getReleaseInfo(null);
-  if (latestReleaseInfo == null) return;
-  final String latestReleaseTag = latestReleaseInfo['tag_name'];
+
   final String deviceReleaseTag = await getDeviceReleaseTag();
   final String? storageReleaseTag = shared.getString('last-app-version');
-  shared.setString('last-app-version', deviceReleaseTag);
 
   if (storageReleaseTag != deviceReleaseTag) {
-    shared.setString('last-app-version', deviceReleaseTag);
-    if (latestReleaseTag == deviceReleaseTag && context.mounted) {
-      await showDialog(
-        context: context,
-        builder: (context) => ReleaseNotesScreen(latestReleaseInfo),
-      );
-    } else {
-      final deviceReleaseInfo = await getReleaseInfo(deviceReleaseTag);
-      if (deviceReleaseInfo == null || !context.mounted) return;
+    final deviceReleaseInfo = await getReleaseInfo(deviceReleaseTag);
+    if (deviceReleaseInfo != null && context.mounted) {
+      shared.setString('last-app-version', deviceReleaseTag);
       await showDialog(
         context: context,
         builder: (context) => ReleaseNotesScreen(deviceReleaseInfo),
@@ -106,14 +142,48 @@ void showUpdateInfoIfRequired(BuildContext context) async {
     }
   }
 
-  if (compareVersions(latestReleaseTag, deviceReleaseTag) > 0 &&
-      context.mounted) {
+  final AvailableVersions? versions = await getAvailableVersions();
+  if (versions == null || !context.mounted) return;
+
+  final String? targetVersion = switch (channel) {
+    UpdateChannel.appStore => versions.latestIOSVersion,
+    UpdateChannel.playStore => versions.playStoreVersion,
+    UpdateChannel.izzyOnDroid => versions.izzyOnDroidVersion,
+    UpdateChannel.github => versions.githubLatestVersion,
+  };
+
+  if (targetVersion == null || !_semverVersionRe.hasMatch(targetVersion.trim())) {
+    return;
+  }
+
+  final String currentVersion = channel == UpdateChannel.github
+      ? deviceReleaseTag
+      : packageInfo.version;
+
+  if (compareVersions(targetVersion, currentVersion) > 0 && context.mounted) {
+    Map<String, dynamic>? releaseInfo;
+    if (versions.githubLatestVersion != null &&
+        compareVersions(versions.githubLatestVersion!, targetVersion) == 0) {
+      if (versions.githubBody != null) {
+        releaseInfo = _formatReleaseInfo(
+          versions.githubLatestVersion!,
+          versions.githubBody!,
+        );
+      } else {
+        releaseInfo = await getReleaseInfo(versions.githubLatestVersion);
+      }
+    } else {
+      releaseInfo = await getReleaseInfo(targetVersion);
+    }
+
+    if (!context.mounted) return;
     await showDialog(
       context: context,
       builder: (context) => NewUpdateAvailableDialog(
-        deviceReleaseTag: deviceReleaseTag,
-        latestReleaseTag: latestReleaseTag,
-        releaseInfo: latestReleaseInfo,
+        deviceReleaseTag: currentVersion,
+        latestReleaseTag: targetVersion,
+        releaseInfo: releaseInfo,
+        channel: channel,
       ),
     );
   }
@@ -128,16 +198,28 @@ Future<String> getDeviceReleaseTag() async {
   return ("v$currentVersion+$buildNumber");
 }
 
-Future<Map?> getReleaseInfo(String? releaseTag) async {
+Map<String, dynamic> _formatReleaseInfo(String tagName, String body) {
+  return {
+    'tag_name': tagName,
+    'body': body,
+    'html_url': 'https://github.com/lanis-mobile/lanis/releases/tag/$tagName',
+  };
+}
+
+Future<Map<String, dynamic>?> getReleaseInfo(String? releaseTag) async {
   try {
-    String url =
-        'https://api.github.com/repos/lanis-mobile/lanis/releases/latest';
-    if (releaseTag != null) {
-      url =
-          'https://api.github.com/repos/lanis-mobile/lanis/releases/tags/$releaseTag';
-    }
+    final String url = releaseTag != null
+        ? '$lanisLoggerBaseUrl/api/release-notes/${Uri.encodeComponent(releaseTag)}'
+        : '$lanisLoggerBaseUrl/api/release-notes';
     final response = await Dio().get(url);
-    return response.data is Map ? response.data as Map : null;
+    final data = response.data;
+    if (data is Map && data['latestVersion'] is String) {
+      return _formatReleaseInfo(
+        data['latestVersion'] as String,
+        data['body'] is String ? data['body'] as String : '',
+      );
+    }
+    return null;
   } on Exception {
     return null;
   }
@@ -263,11 +345,13 @@ class NewUpdateAvailableDialog extends StatelessWidget {
     super.key,
     required this.deviceReleaseTag,
     required this.latestReleaseTag,
-    required this.releaseInfo,
+    this.releaseInfo,
+    this.channel,
   });
   final String deviceReleaseTag;
   final String latestReleaseTag;
-  final Map releaseInfo;
+  final Map? releaseInfo;
+  final UpdateChannel? channel;
 
   @override
   Widget build(BuildContext context) {
@@ -283,17 +367,18 @@ class NewUpdateAvailableDialog extends StatelessWidget {
         ],
       ),
       actions: [
-        TextButton(
-          child: Text(AppLocalizations.of(context).info),
-          onPressed: () => showDialog(
-            context: context,
-            builder: (context) => ReleaseNotesScreen(releaseInfo),
+        if (releaseInfo != null)
+          TextButton(
+            child: Text(AppLocalizations.of(context).info),
+            onPressed: () => showDialog(
+              context: context,
+              builder: (context) => ReleaseNotesScreen(releaseInfo!),
+            ),
           ),
-        ),
         FilledButton(
           onPressed: () {
             Navigator.of(context).pop();
-            launchStore(context: context);
+            launchStore(context: context, channel: channel);
           },
           child: Text(AppLocalizations.of(context).install),
         ),
@@ -302,8 +387,34 @@ class NewUpdateAvailableDialog extends StatelessWidget {
   }
 }
 
-Future<void> launchStore({BuildContext? context}) async {
+Future<void> launchStore({
+  BuildContext? context,
+  UpdateChannel? channel,
+}) async {
   if (!(Platform.isAndroid || Platform.isIOS)) return;
+
+  final effectiveChannel =
+      channel ??
+      (Platform.isIOS ? UpdateChannel.appStore : UpdateChannel.playStore);
+
+  if (effectiveChannel == UpdateChannel.izzyOnDroid) {
+    await safeLaunchUrl(
+      Uri.parse('https://apt.izzysoft.de/fdroid/index/apk/io.github.alessioc42.sph'),
+      context: context,
+      mode: LaunchMode.externalApplication,
+    );
+    return;
+  }
+
+  if (effectiveChannel == UpdateChannel.github) {
+    await safeLaunchUrl(
+      Uri.parse('https://github.com/lanis-mobile/lanis/releases/latest'),
+      context: context,
+      mode: LaunchMode.externalApplication,
+    );
+    return;
+  }
+
   final storeUri = Uri.parse(
     Platform.isAndroid
         ? "market://details?id=io.github.alessioc42.sph"
