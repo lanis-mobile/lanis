@@ -127,9 +127,9 @@ void showUpdateInfoIfRequired(BuildContext context) async {
   final String? storageReleaseTag = shared.getString('last-app-version');
 
   if (storageReleaseTag != deviceReleaseTag) {
-    shared.setString('last-app-version', deviceReleaseTag);
     final deviceReleaseInfo = await getReleaseInfo(deviceReleaseTag);
     if (deviceReleaseInfo != null && context.mounted) {
+      shared.setString('last-app-version', deviceReleaseTag);
       await showDialog(
         context: context,
         builder: (context) => ReleaseNotesScreen(deviceReleaseInfo),
@@ -149,7 +149,8 @@ void showUpdateInfoIfRequired(BuildContext context) async {
 
   if (targetVersion == null ||
       targetVersion.isEmpty ||
-      targetVersion == 'unknown') {
+      targetVersion == 'unknown' ||
+      !targetVersion.contains('.')) {
     return;
   }
 

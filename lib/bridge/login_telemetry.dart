@@ -25,6 +25,7 @@ class AvailableVersions {
     required this.izzyOnDroidVersion,
     this.githubLatestVersion,
     this.githubBody,
+    this.timestamp,
   });
 
   final String latestIOSVersion;
@@ -32,6 +33,13 @@ class AvailableVersions {
   final String izzyOnDroidVersion;
   final String? githubLatestVersion;
   final String? githubBody;
+  final DateTime? timestamp;
+
+  bool get hasAnyVersion =>
+      latestIOSVersion != 'unknown' ||
+      playStoreVersion != 'unknown' ||
+      izzyOnDroidVersion != 'unknown' ||
+      githubLatestVersion != null;
 
   static AvailableVersions? fromJson(dynamic data) {
     if (data is! Map) return null;
@@ -51,6 +59,9 @@ class AvailableVersions {
     final githubBody = rawGithub is Map && rawGithub['body'] is String
         ? rawGithub['body'] as String
         : null;
+    final timestamp = data['timestamp'] is String
+        ? DateTime.tryParse(data['timestamp'] as String)
+        : null;
 
     return AvailableVersions(
       latestIOSVersion: data['latestIOSVersion'] is String
@@ -62,6 +73,7 @@ class AvailableVersions {
       izzyOnDroidVersion: izzyVersion,
       githubLatestVersion: githubLatest,
       githubBody: githubBody,
+      timestamp: timestamp,
     );
   }
 }
@@ -70,6 +82,13 @@ AvailableVersions? _cachedAvailableVersions;
 DateTime? _cachedAvailableVersionsAt;
 
 void _cacheAvailableVersions(AvailableVersions versions) {
+  if (!versions.hasAnyVersion) return;
+  final existingTimestamp = _cachedAvailableVersions?.timestamp;
+  if (existingTimestamp != null &&
+      versions.timestamp != null &&
+      versions.timestamp!.isBefore(existingTimestamp)) {
+    return;
+  }
   _cachedAvailableVersions = versions;
   _cachedAvailableVersionsAt = DateTime.now();
 }
