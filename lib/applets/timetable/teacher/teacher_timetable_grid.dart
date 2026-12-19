@@ -94,7 +94,26 @@ class TeacherTimetableGrid extends StatelessWidget {
     }
 
     final filteredDays = [
-      for (final day in plan.days) filterTeacherDayByBadge(day, selectedBadge),
+      for (var dayCol = 0; dayCol < plan.days.length; dayCol++)
+        () {
+          final weekdayIdx = dayCol < plan.weekdayIndices.length
+              ? plan.weekdayIndices[dayCol]
+              : dayCol;
+          final displayedDay = DateTime(
+            weekStart.year,
+            weekStart.month,
+            weekStart.day + weekdayIdx,
+          );
+          return [
+            for (final d in teacherDisplayEntriesForDay(
+              plan.days[dayCol],
+              displayedDay: displayedDay,
+              planWeekBadge: plan.weekBadge,
+              selectedBadge: selectedBadge,
+            ))
+              d.entry,
+          ];
+        }(),
     ];
 
     final hourWidth = _hourWidth(compact);
@@ -461,6 +480,13 @@ class _SingleDayAgendaList extends StatelessWidget {
                                         ?.copyWith(
                                           fontWeight: FontWeight.w700,
                                           color: style.foreground,
+                                          decoration:
+                                              entry.kind ==
+                                                  TeacherTimetableEntryKind
+                                                      .substitutionChanged
+                                              ? TextDecoration.lineThrough
+                                              : null,
+                                          decorationColor: style.foreground,
                                         ),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
@@ -1107,6 +1133,7 @@ class _TeacherLessonBlock extends StatelessWidget {
       fallbackSubstitution: l10n.teacherTimetableSubstitutionAdded,
       fallbackSubstitutionChanged: l10n.teacherTimetableSubstitutionChanged,
       weekBadgeLabel: l10n.timetableWeek,
+      compactDate: true,
     );
     final style = _entryColors(context, entry);
 
@@ -1159,6 +1186,12 @@ class _TeacherLessonBlock extends StatelessWidget {
                         fontSize: veryCompact ? 9.5 : (compact ? 10.5 : 11.5),
                         fontWeight: FontWeight.w700,
                         color: style.foreground,
+                        decoration:
+                            entry.kind ==
+                                TeacherTimetableEntryKind.substitutionChanged
+                            ? TextDecoration.lineThrough
+                            : null,
+                        decorationColor: style.foreground,
                         height: 1.15,
                       ),
                     ),
