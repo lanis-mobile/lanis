@@ -54,7 +54,10 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
   late Future<void> _conversationFuture = initConversation();
   Timer? _refreshTimer;
   int _lastRefresh = 0;
-  final List<String> _messagesSendInThisSession = [];
+  final Set<String> _sentReplyIds = {};
+  bool _needsFullRefresh = false;
+  int _pendingSends = 0;
+  int _refreshGeneration = 0;
 
   final TextEditingController messageField = TextEditingController();
   final ScrollController scrollController = ScrollController();
@@ -126,16 +129,40 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
   }
 
   Future<void> refreshConversation({bool scrollToEnd = true}) async {
+    if (_pendingSends != 0) return;
+    final generation = ++_refreshGeneration;
     if (widget.newSettings == null) {
       try {
+        // Without a reply ID we cannot match a bubble to an incremental
+        // update. Replace the thread once, then resume incremental polling.
+        if (_needsFullRefresh) {
+          final thread = await ref.read(conversationsParserProvider)
+              .getSingleConversation(widget.id);
+          if (!mounted || generation != _refreshGeneration) return;
+          setState(() {
+            final failed = chat
+                .whereType<Message>()
+                .where((message) => message.status == MessageStatus.error)
+                .toList();
+            renderMessages(thread);
+            chat.addAll(failed);
+            _lastRefresh = thread.msgLastRefresh;
+            _sentReplyIds.clear();
+            _needsFullRefresh = false;
+          });
+          _notifySidebar();
+          if (scrollToEnd) scrollToBottom();
+          return;
+        }
+
         final result = await ref.read(conversationsParserProvider)
             .refreshConversation(widget.id, _lastRefresh);
 
-        if (!mounted) return;
+        if (!mounted || generation != _refreshGeneration) return;
 
         _lastRefresh = result.lastRefresh;
         for (final UnparsedMessage message in result.messages) {
-          if (_messagesSendInThisSession.contains(message.id)) {
+          if (_sentReplyIds.contains(message.id)) {
             continue;
           }
           setState(() {
@@ -247,6 +274,9 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
       }
     });
 
+    // A refresh started before this send must not replace its pending bubble.
+    _refreshGeneration++;
+    _pendingSends++;
     late final ReplyToConversationResult result;
     try {
       result = await ref.read(conversationsParserProvider).replyToConversation(
@@ -263,20 +293,26 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
       _notifySidebar();
       if (!mounted) return;
       setState(() {
-        chat.last.status = MessageStatus.error;
+        textMessage.status = MessageStatus.error;
       });
       showSnackbar(context, AppLocalizations.of(context).errorSendingMessage);
       return;
+    } finally {
+      _pendingSends--;
     }
 
     _notifySidebar();
     if (!mounted) return;
     setState(() {
       if (result.success) {
-        _messagesSendInThisSession.add(result.messageId);
-        chat.last.status = MessageStatus.sent;
+        if (result.messageId.isEmpty) {
+          _needsFullRefresh = true;
+        } else {
+          _sentReplyIds.add(result.messageId);
+        }
+        textMessage.status = MessageStatus.sent;
       } else {
-        chat.last.status = MessageStatus.error;
+        textMessage.status = MessageStatus.error;
         showSnackbar(context, AppLocalizations.of(context).errorSendingMessage);
       }
     });
