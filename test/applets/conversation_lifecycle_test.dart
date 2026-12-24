@@ -1,12 +1,18 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter_quill/flutter_quill.dart'
+    show FlutterQuillLocalizations;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:lanis/applets/conversations/routes.dart';
 import 'package:lanis/applets/conversations/view/chat.dart';
+import 'package:lanis/applets/conversations/view/components/message_widget.dart';
+import 'package:lanis/applets/conversations/view/components/rich_chat_text_editor.dart';
 import 'package:lanis/applets/conversations/view/conversations_view.dart';
+import 'package:lanis/applets/conversations/view/shared.dart';
+import 'package:lanis/themes.dart';
 import 'package:liblanis/liblanis.dart';
 
 import '../helpers/test_app.dart';
@@ -33,7 +39,30 @@ class _Parser extends ConversationsParser {
 
   @override
   Future<Conversation> getSingleConversation(String uniqueID) =>
-      conversation.future;
+      updatedThread == null
+      ? conversation.future
+      : Future.value(updatedThread!);
+
+  Conversation? updatedThread;
+  int? lastCursor;
+
+  @override
+  Future<ReplyToConversationResult> replyToConversation(
+    String headId,
+    String sender,
+    String groupOnly,
+    String privateAnswerOnly,
+    String message,
+  ) async => const ReplyToConversationResult(success: true, messageId: '');
+
+  @override
+  Future<ConversationsRefreshResult> refreshConversation(
+    String uniqID,
+    int lastRefresh,
+  ) async {
+    lastCursor = lastRefresh;
+    return ConversationsRefreshResult(messages: [], lastRefresh: lastRefresh);
+  }
 }
 
 void main() {
@@ -70,6 +99,59 @@ void main() {
     session.connectionChecker.dispose();
     database.dispose();
     LanisClient.reset();
+  });
+
+  testWidgets('a reply without an ID appears once after refresh', (
+    tester,
+  ) async {
+    UnparsedMessage message(String id, String text) => UnparsedMessage(
+      id: id,
+      date: 'heute 12:00',
+      author: 'Test',
+      own: true,
+      content: text,
+    );
+    Conversation thread(List<UnparsedMessage> replies) => Conversation(
+      groupChat: true,
+      onlyPrivateAnswers: false,
+      noReply: false,
+      parent: message('head', 'Hello'),
+      countParents: 0,
+      countStudents: 1,
+      countTeachers: 0,
+      knownParticipants: const [],
+      msgLastRefresh: 1 + replies.length,
+      replies: replies,
+    );
+
+    BubbleStyles.init(Themes.standardTheme.lightTheme!);
+    parser.updatedThread = thread([]);
+    await pumpTestApp(
+      tester,
+      child: Builder(
+        builder: (context) => Localizations.override(
+          context: context,
+          delegates: [FlutterQuillLocalizations.delegate],
+          child: const ConversationChatPage(id: 'test', title: 'Test'),
+        ),
+      ),
+      overrides: [conversationsParserProvider.overrideWithValue(parser)],
+    );
+    await tester.pump();
+    await tester.pump();
+    final editor = tester.widget<RichChatTextEditor>(
+      find.byType(RichChatTextEditor),
+    );
+    await editor.sendMessage('Reply');
+    await tester.pump();
+    parser.updatedThread = thread([message('server-id', 'Reply')]);
+    await tester.pump(const Duration(seconds: 20));
+    await tester.pump();
+    expect(parser.lastCursor, isNull);
+    expect(find.byType(MessageWidget), findsNWidgets(2));
+    await tester.pump(const Duration(seconds: 20));
+    expect(parser.lastCursor, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   for (final unmount in [true, false]) {
