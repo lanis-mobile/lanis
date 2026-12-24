@@ -11,6 +11,8 @@ import 'package:lanis/applets/conversations/view/chat.dart';
 import 'package:lanis/applets/conversations/view/components/message_widget.dart';
 import 'package:lanis/applets/conversations/view/components/rich_chat_text_editor.dart';
 import 'package:lanis/applets/conversations/view/conversations_view.dart';
+import 'package:lanis/applets/conversations/view/shared.dart';
+import 'package:lanis/themes.dart';
 import 'package:liblanis/liblanis.dart';
 
 import '../helpers/test_app.dart';
@@ -122,7 +124,8 @@ void main() {
       replies: replies,
     );
 
-    parser.conversation.complete(thread([]));
+    BubbleStyles.init(Themes.standardTheme.lightTheme!);
+    parser.updatedThread = thread([]);
     await pumpTestApp(
       tester,
       child: Builder(

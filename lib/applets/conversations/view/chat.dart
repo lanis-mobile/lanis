@@ -145,7 +145,14 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
                 .where((message) => message.status == MessageStatus.error)
                 .toList();
             renderMessages(thread);
-            chat.addAll(failed);
+            for (final message in failed) {
+              if (chat.isEmpty ||
+                  (chat.last is Message &&
+                      !message.date.isSameDay(chat.last.date))) {
+                chat.add(DateHeader(date: message.date));
+              }
+              chat.add(message);
+            }
             _lastRefresh = thread.msgLastRefresh;
             _sentReplyIds.clear();
             _needsFullRefresh = false;
