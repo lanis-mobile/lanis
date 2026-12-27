@@ -38,12 +38,19 @@ class _Parser extends ConversationsParser {
   }
 
   @override
-  Future<Conversation> getSingleConversation(String uniqueID) =>
-      updatedThread == null
-      ? conversation.future
-      : Future.value(updatedThread!);
+  Future<Conversation> getSingleConversation(String uniqueID) {
+    fullRefreshCount++;
+    if (pendingFullRefresh != null) {
+      return pendingFullRefresh!.future;
+    }
+    return updatedThread == null
+        ? conversation.future
+        : Future.value(updatedThread!);
+  }
 
   Conversation? updatedThread;
+  Completer<Conversation>? pendingFullRefresh;
+  int fullRefreshCount = 0;
   int? lastCursor;
 
   @override
@@ -148,11 +155,108 @@ void main() {
     await tester.pump(const Duration(seconds: 20));
     await tester.pump();
     expect(parser.lastCursor, isNull);
-    expect(find.byType(MessageWidget), findsNWidgets(2));
+    expect(
+      tester
+          .widgetList<MessageWidget>(find.byType(MessageWidget))
+          .map((widget) => (widget.message.text, widget.message.status))
+          .toList(),
+      [('Reply', MessageStatus.sent), ('Hello', MessageStatus.sent)],
+    );
     await tester.pump(const Duration(seconds: 20));
     expect(parser.lastCursor, 2);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'overlapping refresh does not starve reconciliation and sends supersede in-flight refreshes',
+    (tester) async {
+      UnparsedMessage message(String id, String text) => UnparsedMessage(
+        id: id,
+        date: 'heute 12:00',
+        author: 'Test',
+        own: true,
+        content: text,
+      );
+      Conversation thread(List<UnparsedMessage> replies) => Conversation(
+        groupChat: true,
+        onlyPrivateAnswers: false,
+        noReply: false,
+        parent: message('head', 'Hello'),
+        countParents: 0,
+        countStudents: 1,
+        countTeachers: 0,
+        knownParticipants: const [],
+        msgLastRefresh: 1 + replies.length,
+        replies: replies,
+      );
+
+      BubbleStyles.init(Themes.standardTheme.lightTheme!);
+      parser.updatedThread = thread([]);
+      await pumpTestApp(
+        tester,
+        child: Builder(
+          builder: (context) => Localizations.override(
+            context: context,
+            delegates: [FlutterQuillLocalizations.delegate],
+            child: const ConversationChatPage(id: 'test', title: 'Test'),
+          ),
+        ),
+        overrides: [conversationsParserProvider.overrideWithValue(parser)],
+      );
+      await tester.pump();
+      await tester.pump();
+      final editor = tester.widget<RichChatTextEditor>(
+        find.byType(RichChatTextEditor),
+      );
+      await editor.sendMessage('Reply 1');
+      await tester.pump();
+
+      // Start a slow full refresh, then let another timer tick overlap it.
+      final firstRefresh = Completer<Conversation>();
+      parser.pendingFullRefresh = firstRefresh;
+      parser.fullRefreshCount = 0;
+      await tester.pump(const Duration(seconds: 20));
+      expect(parser.fullRefreshCount, 1);
+      await tester.pump(const Duration(seconds: 20));
+      expect(parser.fullRefreshCount, 1);
+
+      // Completing the first refresh still reconciles instead of being discarded.
+      firstRefresh.complete(thread([message('id-1', 'Reply 1')]));
+      parser.pendingFullRefresh = null;
+      await tester.pump();
+      await tester.pump();
+      expect(
+        tester
+            .widgetList<MessageWidget>(find.byType(MessageWidget))
+            .map((widget) => (widget.message.text, widget.message.status))
+            .toList(),
+        [('Reply 1', MessageStatus.sent), ('Hello', MessageStatus.sent)],
+      );
+
+      // A reply sent while a full refresh is in flight must not be overwritten.
+      await editor.sendMessage('Reply 2');
+      await tester.pump();
+      final supersededRefresh = Completer<Conversation>();
+      parser.pendingFullRefresh = supersededRefresh;
+      await tester.pump(const Duration(seconds: 20));
+      await editor.sendMessage('Reply 3');
+      await tester.pump();
+      supersededRefresh.complete(
+        thread([message('id-1', 'Reply 1'), message('id-2', 'Reply 2')]),
+      );
+      parser.pendingFullRefresh = null;
+      await tester.pump();
+      await tester.pump();
+      expect(
+        tester
+            .widgetList<MessageWidget>(find.byType(MessageWidget))
+            .map((widget) => widget.message.text)
+            .toList(),
+        ['Reply 3', 'Reply 2', 'Reply 1', 'Hello'],
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   for (final unmount in [true, false]) {
     testWidgets(

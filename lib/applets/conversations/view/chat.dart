@@ -56,6 +56,7 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
   int _lastRefresh = 0;
   final Set<String> _sentReplyIds = {};
   bool _needsFullRefresh = false;
+  bool _refreshInFlight = false;
   int _pendingSends = 0;
   int _refreshGeneration = 0;
 
@@ -85,7 +86,7 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
   void initRefreshTimer() {
     _refreshTimer?.cancel();
     _refreshTimer = Timer.periodic(const Duration(seconds: 20), (_) async {
-      if (!mounted) return;
+      if (!mounted || _refreshInFlight) return;
       setState(() {
         refreshing = true;
       });
@@ -123,15 +124,17 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
       widget.onSidebarChanged!();
       return;
     }
+    if (!mounted) return;
     unawaited(
       ref.read(conversationsParserProvider).fetchData(forceRefresh: true),
     );
   }
 
   Future<void> refreshConversation({bool scrollToEnd = true}) async {
-    if (_pendingSends != 0) return;
+    if (_pendingSends != 0 || _refreshInFlight) return;
     final generation = ++_refreshGeneration;
     if (widget.newSettings == null) {
+      _refreshInFlight = true;
       try {
         // Without a reply ID we cannot match a bubble to an incremental
         // update. Replace the thread once, then resume incremental polling.
@@ -190,11 +193,14 @@ class _ConversationsChatState extends ConsumerState<ConversationsChat>
         // Scroll to bottom after refresh
         if (scrollToEnd) scrollToBottom();
       } on NoConnectionException {
+        if (!mounted || generation != _refreshGeneration) return;
         showNoInternetDialog();
       } catch (e) {
         logger.w(
           "Error while refreshing conversation. This can happen, when the user tuns off their phone or suspends the app.",
         );
+      } finally {
+        _refreshInFlight = false;
       }
     }
   }
